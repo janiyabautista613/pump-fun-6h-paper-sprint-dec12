@@ -1,23 +1,24 @@
 // Pump.fun 6h paper sprint bot.
 //
-// Idea, from how bonding curves actually behave: a coin that is already
-// established (real SOL in the curve, a trading history behind it) and then
-// prints a short, buy-dominated burst tends to keep drifting up for a couple
-// of minutes, then decays -- most curves bleed value over longer horizons.
-// So this bot scalps bursts and refuses to marry positions:
+// Idea, from how bonding curves actually behave: most curves bleed value,
+// and the 1.25%-per-side curve fee means a trade needs a real move, not a
+// wiggle. Two setups produce moves big enough to clear that bar:
 //
-//   * entry only on established, liquid curves showing a fresh burst
-//     (price up over the last ~60 slots, buy volume dominating, but the
-//     move over ~220 slots still modest, so we are not chasing a top);
-//   * size in tranches under the 1%-of-real-reserve order cap, adding only
-//     while the burst persists and price has not run away from our average;
-//   * exits are mechanical: hard stop, take-profit, a trailing stop once a
-//     position has been meaningfully green, a momentum-flip exit, and a
-//     time stop, because a burst that has not paid in ~350 slots is over;
-//   * a pace guard watches the 20-distinct-coins guardrail: if distinct
-//     coins traded fall behind the pace a 6-hour window needs, entry
-//     thresholds loosen (with smaller size) so qualification never depends
-//     on the perfect setup appearing.
+//   * hot launches: a coin minutes old that already holds double-digit SOL
+//     of real reserve with buy volume dominating since creation and many
+//     distinct buyers is being actively pushed; that push tends to continue
+//     hard before it fades, so these get the biggest size and wide exits;
+//   * established bursts: an older, liquid curve printing a short
+//     buy-dominated burst on modest volume tends to drift up for a couple
+//     of minutes, then decay -- a scalp with tight exits, never a marriage.
+//
+// Size goes in tranches under the 1%-of-real-reserve order cap, adding only
+// while the setup persists and price has not run away from our average.
+// Exits are mechanical per sleeve: hard stop, take-profit, trailing stop,
+// flow-flip exit, and time stops. A pace guard watches the 20-distinct-
+// coins guardrail: if distinct coins traded fall behind the pace a 6-hour
+// window needs, small loosened-threshold trades fill the gap so
+// qualification never depends on the perfect setup appearing.
 //
 // Everything is deterministic: decisions depend only on the batch stream,
 // ties break on the mint string, and there is no clock or randomness.
@@ -46,6 +47,8 @@ interface Curve {
   lastBuySlot: number;
 }
 
+type Sleeve = 'launch' | 'burst' | 'pace';
+
 interface Position {
   mint: string;
   tokens: bigint;
@@ -53,45 +56,89 @@ interface Position {
   openedSlot: number;
   peakReturn: number;
   exitWanted: boolean;
-  paceTrade: boolean;
+  sleeve: Sleeve;
 }
 
 interface Pending {
   mint: string;
   side: string;
   decidedSlot: number;
-  paceTrade: boolean;
+  sleeve: Sleeve;
 }
 
 const LAMPORTS = 1_000_000_000;
 
 // ---- strategy constants (slots are ~0.4s) ----
-const MIN_REAL_SOL = 6; // curve must hold real SOL: established, sizable orders
-const MAX_REAL_SOL = 58; // near graduation the curve gets jumpy and crowded
-const BURST_MIN = 0.025; // price gain over ~60 slots to call it a burst
-const BURST_MAX = 0.18; // beyond this we would be chasing
-const RUN220_MIN = -0.06; // ~220-slot move must not be a collapse...
-const RUN220_MAX = 0.35; // ...nor an already-extended run
-const BUY_SHARE_220 = 0.62;
-const BUY_SHARE_60 = 0.55;
-const MIN_TRADES_220 = 8;
-const MIN_AGE_SLOTS = 2000; // young curves mostly die; let others prove them
-const TARGET_MIN_SOL = 0.3;
-const TARGET_MAX_SOL = 1.15;
-const MAX_COMMITTED_SOL = 7.0;
-const ADD_MIN_GAP_SLOTS = 25;
-const ADD_MAX_RUNUP = 0.06; // do not add if price ran >6% past our average
-const HARD_STOP = -0.09;
-const TAKE_PROFIT = 0.14;
-const TRAIL_ARM = 0.07; // trailing stop arms once this green
-const TRAIL_GIVEBACK = 0.05; // ...and fires on this much giveback from peak
-const TIME_STOP_SLOTS = 350;
-const MAX_HOLD_SLOTS = 900;
-const COOLDOWN_SLOTS = 700;
-const MAX_ENTRIES_PER_MINT = 2;
-const BUY_SLIPPAGE_BPS = 400;
-const SELL_SLIPPAGE_BPS = 700;
+// Hot-launch sleeve.
+const LAUNCH_MAX_AGE = 450; // minutes old, no more
+const LAUNCH_MIN_AGE = 60; // let the first print settle; first-crossing is the top
+const LAUNCH_MIN_REAL_SOL = 16; // real money already in, fast
+const LAUNCH_MAX_REAL_SOL = 48;
+const LAUNCH_MIN_BUY_SHARE = 0.75; // since creation
+const LAUNCH_MIN_BUYERS = 10;
+const LAUNCH_TARGET_SOL = 1.4;
+// Established-burst sleeve.
+const BURST_MIN_AGE = 6000; // a survivor, not a newborn
+const BURST_MIN_REAL_SOL = 12;
+const BURST_MAX_REAL_SOL = 52;
+const BURST_MIN = 0.02; // price gain over ~60 slots to call it a burst
+const BURST_MAX = 0.12; // beyond this we would be chasing
+const RUN220_MIN = -0.02; // ~220-slot move must not be a collapse...
+const RUN220_MAX = 0.16; // ...nor an already-extended run
+const BURST_BUY_SHARE_220 = 0.65;
+const BURST_MIN_VOL_220 = 0.8; // quiet accumulation, not a crowded frenzy
+const BURST_MAX_VOL_220 = 4.5;
+const BURST_TARGET_SOL = 0.3;
+const PACE_TARGET_SOL = 0.18;
+const MAX_COMMITTED_SOL = 7.5;
+const ADD_MIN_GAP_SLOTS = 18;
+const COOLDOWN_SLOTS = 1500;
+const MAX_ENTRIES_PER_MINT = 1;
+const BUY_SLIPPAGE_BPS = 200;
+const SELL_SLIPPAGE_BPS = 600;
 const FEE_RATE = 0.0125; // protocol + creator fallback, for value estimates
+
+interface ExitRules {
+  hardStop: number;
+  takeProfit: number;
+  trailArm: number;
+  trailGiveback: number;
+  timeStopSlots: number;
+  timeStopMinReturn: number;
+  maxHoldSlots: number;
+}
+
+const EXIT_RULES: Record<Sleeve, ExitRules> = {
+  // Launch pushes run far and swing wide; give them room, cap the tail.
+  launch: {
+    hardStop: -0.11,
+    takeProfit: 0.45,
+    trailArm: 0.15,
+    trailGiveback: 0.1,
+    timeStopSlots: 700,
+    timeStopMinReturn: 0.03,
+    maxHoldSlots: 1800,
+  },
+  // Burst drift is a couple of minutes; bank it or leave.
+  burst: {
+    hardStop: -0.05,
+    takeProfit: 0.07,
+    trailArm: 0.04,
+    trailGiveback: 0.025,
+    timeStopSlots: 180,
+    timeStopMinReturn: 0.02,
+    maxHoldSlots: 450,
+  },
+  pace: {
+    hardStop: -0.05,
+    takeProfit: 0.06,
+    trailArm: 0.035,
+    trailGiveback: 0.025,
+    timeStopSlots: 160,
+    timeStopMinReturn: 0.015,
+    maxHoldSlots: 400,
+  },
+};
 
 const curves = new Map<string, Curve>();
 const positions = new Map<string, Position>();
@@ -188,7 +235,7 @@ function pendingFor(mint: string, side: string): boolean {
 function committedSol(): number {
   let total = 0;
   for (const p of positions.values()) total += Number(p.costLamports) / LAMPORTS;
-  for (const p of pending.values()) if (p.side === 'buy') total += 0.5;
+  for (const p of pending.values()) if (p.side === 'buy') total += 0.4;
   return total;
 }
 
@@ -208,87 +255,112 @@ function paceLevel(slot: number): number {
 interface Candidate {
   curve: Curve;
   score: number;
-  paceTrade: boolean;
+  sleeve: Sleeve;
+  targetSol: number;
 }
 
 function evaluateEntry(c: Curve, slot: number, pace: number): Candidate | null {
   if (c.complete || c.price <= 0) return null;
   if (slot < c.cooldownUntil) return null;
-  if (c.entries >= MAX_ENTRIES_PER_MINT && !positions.has(c.mint)) return null;
   if (pendingFor(c.mint, 'buy')) return null;
+  if (slot - c.lastTradeSlot > 12) return null; // setup must be live
   const realSol = c.realQuote / LAMPORTS;
-  if (realSol < MIN_REAL_SOL || realSol > MAX_REAL_SOL) return null;
-  const age = c.createdSlot === null ? slot - c.firstSeenSlot + MIN_AGE_SLOTS : slot - c.createdSlot;
-  if (age < MIN_AGE_SLOTS) return null;
-  if (slot - c.lastTradeSlot > 12) return null; // burst must be live
+  const held = positions.get(c.mint);
+  if (held === undefined && c.entries >= MAX_ENTRIES_PER_MINT) return null;
 
   const p60 = priceAgo(c, slot - 60, 90);
-  const p25 = priceAgo(c, slot - 25, 60);
-  const p220 = priceAgo(c, slot - 220, 160);
-  if (p60 <= 0 || p220 <= 0) return null;
-  const r60 = c.price / p60 - 1;
-  const r25 = p25 > 0 ? c.price / p25 - 1 : 0;
-  const r220 = c.price / p220 - 1;
-  const w220 = windowStats(c, slot - 220);
-  const w60 = windowStats(c, slot - 60);
-  const share220 = buyShare(w220);
-  const share60 = buyShare(w60);
-  const vol220 = w220.buySol + w220.sellSol;
+  const r60 = p60 > 0 ? c.price / p60 - 1 : 0;
 
-  const held = positions.has(c.mint);
-  let paceTrade = false;
-  if (held) {
-    // Add-on tranche: burst still alive, price not far past our average.
-    const p = positions.get(c.mint) as Position;
+  // Add-on tranche for a held position: setup still alive, price not far
+  // past our average entry.
+  if (held !== undefined) {
     if (slot - c.lastBuySlot < ADD_MIN_GAP_SLOTS) return null;
-    if (r60 < 0.01 || share60 < 0.5) return null;
-    const avgPrice = Number(p.costLamports) / Number(p.tokens);
-    if (avgPrice > 0 && c.price / avgPrice - 1 > ADD_MAX_RUNUP) return null;
-  } else if (pace === 0) {
-    if (r60 < BURST_MIN || r60 > BURST_MAX) return null;
-    if (r25 < 0.004) return null;
-    if (r220 < RUN220_MIN || r220 > RUN220_MAX) return null;
-    if (share220 < BUY_SHARE_220 || share60 < BUY_SHARE_60) return null;
-    if (w220.trades < MIN_TRADES_220 || vol220 < 0.7) return null;
-  } else if (pace === 1) {
-    paceTrade = true;
-    if (r60 < 0.012 || r60 > 0.22) return null;
-    if (r220 < -0.12 || r220 > 0.45) return null;
-    if (share220 < 0.55 || share60 < 0.5) return null;
-    if (w220.trades < 6 || vol220 < 0.5) return null;
-  } else {
-    paceTrade = true;
-    if (r60 < -0.02 || r60 > 0.3) return null;
-    if (r220 < -0.25) return null;
-    if (share220 < 0.45) return null;
-    if (w220.trades < 5 || vol220 < 0.4) return null;
+    if (held.sleeve === 'pace') return null; // pace trades stay small
+    const avgPrice = Number(held.costLamports) / Number(held.tokens);
+    const runup = avgPrice > 0 ? c.price / avgPrice - 1 : 0;
+    if (held.sleeve === 'launch') {
+      if (c.createdSlot === null || slot - c.createdSlot > 1000) return null;
+      // Add only into strength: never average down a fading launch.
+      if (realSol < 12 || r60 < 0.01 || runup < -0.01 || runup > 0.12) return null;
+      // Finishing a proven launch position beats starting a new one.
+      return { curve: c, score: 4.5, sleeve: 'launch', targetSol: LAUNCH_TARGET_SOL };
+    }
+    const w60 = windowStats(c, slot - 60);
+    if (r60 < 0.008 || buyShare(w60) < 0.5 || runup > 0.05) return null;
+    return { curve: c, score: 1, sleeve: 'burst', targetSol: BURST_TARGET_SOL };
   }
 
-  // Rank bursts by strength tempered by how extended they already are and
-  // by curve size (bigger real reserve = bigger allowed tranche, less
-  // relative impact). Deterministic; mint breaks ties at sort time.
-  const score =
-    r60 * 2.2 +
-    Math.max(0, r25) * 1.2 +
-    (share220 - 0.5) * 0.35 +
-    Math.min(realSol, 50) * 0.0012 -
-    Math.max(0, r220 - 0.15) * 0.5 -
-    (paceTrade ? 0.05 : 0);
-  return { curve: c, score, paceTrade };
+  // Hot launch: young, real money in fast, buy-dominated since creation.
+  if (c.createdSlot !== null && slot - c.createdSlot <= LAUNCH_MAX_AGE) {
+    const launchAge = slot - c.createdSlot;
+    if (
+      launchAge >= LAUNCH_MIN_AGE &&
+      realSol >= LAUNCH_MIN_REAL_SOL &&
+      realSol <= LAUNCH_MAX_REAL_SOL &&
+      r60 >= 0.015 &&
+      r60 <= 0.3
+    ) {
+      const sinceBirth = windowStats(c, c.createdSlot);
+      const share = buyShare(sinceBirth);
+      if (share >= LAUNCH_MIN_BUY_SHARE && sinceBirth.buyers >= LAUNCH_MIN_BUYERS && sinceBirth.trades >= 10) {
+        const score = 3 + share + Math.min(realSol, 40) * 0.01 + Math.min(sinceBirth.buyers, 30) * 0.01;
+        return { curve: c, score, sleeve: 'launch', targetSol: LAUNCH_TARGET_SOL };
+      }
+    }
+    // A young coin that is not a hot launch is not a burst candidate either;
+    // but it can still serve as a pace trade below if we are behind.
+    if (pace === 0) return null;
+  }
+
+  const p220 = priceAgo(c, slot - 220, 160);
+  if (p60 <= 0 || p220 <= 0) return null;
+  const r220 = c.price / p220 - 1;
+  const w220 = windowStats(c, slot - 220);
+  const share220 = buyShare(w220);
+  const vol220 = w220.buySol + w220.sellSol;
+  // Unknown creation slot means the coin predates the window: a survivor.
+  const age = c.createdSlot === null ? BURST_MIN_AGE + (slot - c.firstSeenSlot) : slot - c.createdSlot;
+
+  if (
+    age >= BURST_MIN_AGE &&
+    realSol >= BURST_MIN_REAL_SOL &&
+    realSol <= BURST_MAX_REAL_SOL &&
+    r60 >= BURST_MIN &&
+    r60 <= BURST_MAX &&
+    r220 >= RUN220_MIN &&
+    r220 <= RUN220_MAX &&
+    share220 >= BURST_BUY_SHARE_220 &&
+    vol220 >= BURST_MIN_VOL_220 &&
+    vol220 <= BURST_MAX_VOL_220 &&
+    w220.trades >= 8
+  ) {
+    const score = 1.5 + r60 * 2 + (share220 - 0.5) * 0.4 - Math.max(0, vol220 - 3) * 0.05;
+    return { curve: c, score, sleeve: 'burst', targetSol: BURST_TARGET_SOL };
+  }
+
+  // Pace trades: only when behind the 20-coin pace, small and liquid.
+  if (pace > 0 && realSol >= 8 && realSol <= 60 && w220.trades >= 6 && vol220 >= 0.5) {
+    const ok =
+      pace === 1
+        ? r60 >= 0.01 && r60 <= 0.2 && r220 >= -0.1 && share220 >= 0.55
+        : r60 >= -0.02 && r60 <= 0.3 && r220 >= -0.25 && share220 >= 0.45;
+    if (ok) return { curve: c, score: 0.5 + r60, sleeve: 'pace', targetSol: PACE_TARGET_SOL };
+  }
+  return null;
 }
 
 function exitWanted(c: Curve, p: Position, slot: number): boolean {
   if (p.exitWanted) return true;
+  const rules = EXIT_RULES[p.sleeve];
   const ret = estimatedReturn(c, p);
   if (ret > p.peakReturn) p.peakReturn = ret;
   const held = slot - p.openedSlot;
-  if (ret <= HARD_STOP) return true;
-  if (ret >= TAKE_PROFIT) return true;
-  if (p.peakReturn >= TRAIL_ARM && ret <= p.peakReturn - TRAIL_GIVEBACK) return true;
-  if (held >= MAX_HOLD_SLOTS) return true;
-  const timeStop = p.paceTrade ? 220 : TIME_STOP_SLOTS;
-  if (held >= timeStop && ret < 0.03) return true;
-  if (held >= 70 && ret < -0.02) {
+  if (ret <= rules.hardStop) return true;
+  if (ret >= rules.takeProfit) return true;
+  if (p.peakReturn >= rules.trailArm && ret <= p.peakReturn - rules.trailGiveback) return true;
+  if (held >= rules.maxHoldSlots) return true;
+  if (held >= rules.timeStopSlots && ret < rules.timeStopMinReturn) return true;
+  if (held >= 70 && ret < -0.02 && p.sleeve !== 'launch') {
     const w60 = windowStats(c, slot - 60);
     if (w60.trades >= 4 && buyShare(w60) < 0.35) return true; // flow flipped
   }
@@ -319,7 +391,7 @@ function decide(slot: number, touched: Set<string>): OrderOut[] {
     if (!exitWanted(c, p, slot)) continue;
     p.exitWanted = true;
     const id = `o${++orderSeq}`;
-    pending.set(id, { mint, side: 'sell', decidedSlot: slot, paceTrade: p.paceTrade });
+    pending.set(id, { mint, side: 'sell', decidedSlot: slot, sleeve: p.sleeve });
     orders.push({
       side: 'sell',
       client_id: id,
@@ -353,14 +425,15 @@ function decide(slot: number, touched: Set<string>): OrderOut[] {
     const c = cand.curve;
     const held = positions.get(c.mint);
     if (held === undefined && openCount >= maxOpenPositions) continue;
+    // Pace trades must not crowd out a hot launch: keep one slot free
+    // unless we are deep behind the 20-coin pace.
+    if (cand.sleeve === 'pace' && held === undefined && pace < 2 && openCount >= maxOpenPositions - 1) continue;
     if (committed >= MAX_COMMITTED_SOL) break;
 
     const realSol = c.realQuote / LAMPORTS;
     const capSol = (realSol * maxOrderBps) / 10000;
-    let targetSol = Math.min(TARGET_MAX_SOL, Math.max(TARGET_MIN_SOL, realSol * 0.035));
-    if (cand.paceTrade && held === undefined) targetSol = Math.min(targetSol, 0.3);
     const alreadySol = held === undefined ? 0 : Number(held.costLamports) / LAMPORTS;
-    const wantSol = Math.min(capSol * 0.96, targetSol - alreadySol);
+    const wantSol = Math.min(capSol * 0.96, cand.targetSol - alreadySol);
     if (wantSol < 0.02) continue; // below this, fees and the round-trip bar bite
     const spendSol = Math.min(wantSol, MAX_COMMITTED_SOL - committed);
     const lamports = BigInt(Math.floor(spendSol * LAMPORTS));
@@ -368,7 +441,7 @@ function decide(slot: number, touched: Set<string>): OrderOut[] {
     if (lamports + 200_000n > cashLamports) continue;
 
     const id = `o${++orderSeq}`;
-    pending.set(id, { mint: c.mint, side: 'buy', decidedSlot: slot, paceTrade: cand.paceTrade });
+    pending.set(id, { mint: c.mint, side: 'buy', decidedSlot: slot, sleeve: cand.sleeve });
     c.lastBuySlot = slot;
     orders.push({
       side: 'buy',
@@ -401,13 +474,13 @@ function applyFills(fills: any[], slot: number): void {
           openedSlot: slot,
           peakReturn: 0,
           exitWanted: false,
-          paceTrade: pend?.paceTrade ?? false,
+          sleeve: pend?.sleeve ?? 'burst',
         });
       }
     }
     if (f.side === 'sell' && f.status === 'filled' && c !== undefined) {
       // Position removal is confirmed by the account snapshot; set the
-      // cooldown now so we do not immediately re-chase the same burst.
+      // cooldown now so we do not immediately re-chase the same setup.
       c.cooldownUntil = Math.max(c.cooldownUntil, slot + COOLDOWN_SLOTS);
     }
     if (f.status !== 'filled' && pend !== undefined && pend.side === 'buy' && c !== undefined) {
@@ -432,7 +505,7 @@ function applyAccount(account: any, slot: number): void {
         openedSlot: slot,
         peakReturn: 0,
         exitWanted: false,
-        paceTrade: false,
+        sleeve: 'burst',
       });
     } else {
       existing.tokens = tokens;
